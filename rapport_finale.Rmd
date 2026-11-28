@@ -838,12 +838,12 @@ saisonniers <- prev_saison %>%
 prev_groupes <- prep %>%
   group_by(NAME) %>%
   summarise(MOIS = sum(TRAIN)) %>%
+  left_join(prof_cl, by = "NAME") %>%
   mutate(GROUPE = case_when(
-    NAME == "0998BR"      ~ "E. Grand site à départager",
-    NAME %in% saisonniers ~ "A. Saisonnier",
-    MOIS < 12             ~ "D. Historique très court",
-    MOIS < 24             ~ "C. Historique moyen",
-    TRUE                  ~ "B. Historique long"))
+    NAME %in% giants        ~ "Grands sites",
+    CLUSTER == 1            ~ "Groupe 1 (croissance)",
+    CLUSTER == 4            ~ "Groupe 4 (légère baisse)",
+    CLUSTER %in% c(2, 3, 5) ~ "Groupes 2, 3, 5 (changement de niveau)"))
 ```
 
 La prévision porte sur la consommation journalière corrigée, calculée sur la seule période d'apprentissage définie en annexe B.4. Les 35 mois sont disponibles pour tous les sites, mais pour les `r sum(prev_groupes$MOIS < 35)` sites ayant connu un changement durable de niveau, seuls les mois postérieurs à ce changement sont utilisés : les mois antérieurs décrivent un fonctionnement qui n'existe plus. La prévision journalière est ensuite multipliée par 31 jours pour obtenir la consommation de décembre.
@@ -965,15 +965,21 @@ prev_methodes <- list(
   },
   ETS   = function(x) as.numeric(forecast(ets(x), h = 1)$mean),
   ARIMA = function(x) as.numeric(forecast(auto.arima(x, seasonal = FALSE), h = 1)$mean),
-  SNAIVE = function(x) x[length(x) - 11],
+  SNAIVE = function(x) {
+    n <- length(x); if (n < 12) stop("historique trop court")
+    x[n - 11]
+  },
   SNAIVE_CROISSANCE = function(x) {
-    n <- length(x)
+    n <- length(x); if (n < 15) stop("historique trop court")
     x[n - 11] * mean(x[(n - 2):n]) / mean(x[(n - 14):(n - 12)])
   },
   STL    = function(x) as.numeric(stlf(ts(x, frequency = 12), h = 1)$mean),
   SARIMA = function(x) as.numeric(forecast(auto.arima(ts(x, frequency = 12)), h = 1)$mean),
   MED3    = function(x) median(tail(x, 3)),
-  SNAIVE2 = function(x) mean(c(x[length(x) - 11], x[length(x) - 23]))
+  SNAIVE2 = function(x) {
+    n <- length(x); if (n < 24) stop("historique trop court")
+    mean(c(x[n - 11], x[n - 23]))
+  }
 )
 
 prev_methodes$COMBI_TENDANCE <- function(x) {
@@ -1028,11 +1034,10 @@ prev_saison_m <- c("SNAIVE", "SNAIVE2", "SNAIVE_CROISSANCE",
                    "STL", "SARIMA", "COMBI_SAISON")
 
 prev_candidats <- list(
-  "A. Saisonnier"              = c("NAIVE", "ARIMA", prev_saison_m),
-  "B. Historique long"         = c(prev_tendance, "SNAIVE", "SNAIVE_CROISSANCE"),
-  "C. Historique moyen"        = prev_tendance,
-  "D. Historique très court"   = c("NAIVE", "MOY3", "MED3"),
-  "E. Grand site à départager" = c(prev_tendance, prev_saison_m))
+  "Grands sites"                           = c(prev_tendance, prev_saison_m),
+  "Groupe 1 (croissance)"                  = c(prev_tendance, "SNAIVE", "SNAIVE_CROISSANCE"),
+  "Groupe 4 (légère baisse)"               = c(prev_tendance, "SNAIVE", "SNAIVE_CROISSANCE"),
+  "Groupes 2, 3, 5 (changement de niveau)" = prev_tendance)
 
 # Nombre de mois testés dans chaque groupe
 prev_n_test <- c("A. Saisonnier"              = 11,
@@ -1062,18 +1067,20 @@ prev_backtest_site <- function(d, methodes, n_test) {
 ```
 
 ```{r}
-# Validation de tous les sites (quelques minutes de calcul)
+# Validation : décembre 2020 à novembre 2021, avec au moins 6 mois d'apprentissage
 prev_resultats <- NULL
 prev_sites <- prev_groupes$NAME
 
 for (prev_i in seq_along(prev_sites)) {
   prev_nom    <- prev_sites[prev_i]
   prev_groupe <- prev_groupes$GROUPE[prev_groupes$NAME == prev_nom]
-  message(prev_i, "/", length(prev_sites), " : ", prev_nom)
+  prev_mois   <- prev_groupes$MOIS[prev_groupes$NAME == prev_nom]
+  prev_nt     <- min(12, prev_mois - 6)
+  message(prev_i, "/", length(prev_sites), " : ", prev_nom, " (", max(prev_nt, 0), " mois testés)")
+  if (prev_nt < 1) next
 
   prev_d <- prep %>% filter(NAME == prev_nom, TRAIN) %>% arrange(MONTH)
-  prev_r <- prev_backtest_site(prev_d, prev_candidats[[prev_groupe]],
-                               prev_n_test[[prev_groupe]])
+  prev_r <- prev_backtest_site(prev_d, prev_candidats[[prev_groupe]], prev_nt)
   prev_r$NAME   <- prev_nom
   prev_r$GROUPE <- prev_groupe
   prev_resultats <- rbind(prev_resultats, prev_r)
@@ -1086,11 +1093,6 @@ prev_ordre <- c("NAIVE", "MOY3", "MED3", "SNAIVE", "SNAIVE2", "DRIFT",
                 "SNAIVE_CROISSANCE", "REGRESSION", "ETS", "ARIMA",
                 "STL", "SARIMA", "COMBI_TENDANCE", "COMBI_SAISON")
 
-# Erreur moyenne (MAPE) de chaque méthode dans chaque groupe
-prev_mape <- prev_resultats %>%
-  group_by(GROUPE, METHODE) %>%
-  summarise(MAPE = mean(ERREUR_PCT, na.rm = TRUE), .groups = "drop")
-
 # Règle de parcimonie : la méthode la plus simple à 0,5 point au plus de la meilleure
 prev_choisir <- function(m) {
   m %>%
@@ -1099,38 +1101,59 @@ prev_choisir <- function(m) {
     slice(1)
 }
 
+# Groupes de la section 2.5 : une méthode par groupe
+prev_mape <- prev_resultats %>%
+  filter(GROUPE != "Grands sites") %>%
+  group_by(GROUPE, METHODE) %>%
+  summarise(MAPE = mean(ERREUR_PCT, na.rm = TRUE), .groups = "drop")
+
 prev_choix <- prev_mape %>%
   group_by(GROUPE) %>%
   group_modify(~ prev_choisir(.x)) %>%
   ungroup()
 
-# Grand site 0698BR : même règle, appliquée à ce seul site
-prev_choix_0698 <- prev_resultats %>%
-  filter(NAME == "0698BR") %>%
-  group_by(METHODE) %>%
-  summarise(MAPE = mean(ERREUR_PCT, na.rm = TRUE)) %>%
-  prev_choisir()
+# Deux grands sites : une méthode par site
+prev_mape_grands <- prev_resultats %>%
+  filter(GROUPE == "Grands sites") %>%
+  group_by(NAME, METHODE) %>%
+  summarise(MAPE = mean(ERREUR_PCT, na.rm = TRUE), .groups = "drop")
+
+prev_choix_grands <- prev_mape_grands %>%
+  group_by(NAME) %>%
+  group_modify(~ prev_choisir(.x)) %>%
+  ungroup()
 ```
 
 ```{r}
 prev_mape %>%
-  mutate(G = substr(GROUPE, 1, 1),
+  mutate(G = case_when(GROUPE == "Groupe 1 (croissance)"    ~ "G1",
+                       GROUPE == "Groupe 4 (légère baisse)" ~ "G4",
+                       TRUE                                 ~ "G235"),
          MAPE = paste0(fr(MAPE, 1), " %")) %>%
   select(METHODE, G, MAPE) %>%
   pivot_wider(names_from = G, values_from = MAPE, values_fill = "–") %>%
   arrange(match(METHODE, prev_ordre)) %>%
-  select(METHODE, A, B, C, D, E) %>%
-  kable(col.names = c("Méthode", "A", "B", "C", "D", "E"),
-        align = c("l", rep("r", 5)), booktabs = TRUE,
+  select(METHODE, G1, G4, G235) %>%
+  kable(col.names = c("Méthode", "Groupe 1", "Groupe 4", "Groupes 2, 3, 5"),
+        align = c("l", "r", "r", "r"), booktabs = TRUE,
         caption = "Erreur moyenne de prévision (MAPE) par méthode et par groupe") %>%
   kable_styling(latex_options = "HOLD_position")
 ```
 
-Les écarts entre les meilleures méthodes sont faibles : dans le groupe B, la combinaison, ARIMA, ETS et la méthode naïve se tiennent en 0,1 point. Une différence aussi faible, mesurée sur quelques mois, n'est pas significative. Le choix suit donc une règle de parcimonie : on retient la méthode la plus simple dont l'erreur ne dépasse pas celle de la meilleure méthode de plus de 0,5 point. Cette règle est appliquée automatiquement à chaque groupe, et pourrait l'être de la même façon à un parc beaucoup plus grand.
+```{r}
+prev_mape_grands %>%
+  mutate(MAPE = paste0(fr(MAPE, 1), " %")) %>%
+  pivot_wider(names_from = NAME, values_from = MAPE, values_fill = "–") %>%
+  arrange(match(METHODE, prev_ordre)) %>%
+  kable(col.names = c("Méthode", "0698BR", "0998BR"),
+        align = c("l", "r", "r"), booktabs = TRUE,
+        caption = "Erreur moyenne de prévision (MAPE) pour les deux grands sites") %>%
+  kable_styling(latex_options = "HOLD_position")
+```
 
 ```{r}
 bind_rows(prev_choix,
-          prev_choix_0698 %>% mutate(GROUPE = "Grand site 0698BR")) %>%
+          prev_choix_grands %>% mutate(GROUPE = paste0(NAME, " (grand site)"))) %>%
   mutate(MAPE = paste0(fr(MAPE, 1), " %")) %>%
   select(GROUPE, METHODE, MAPE) %>%
   kable(col.names = c("Groupe ou site", "Méthode retenue", "MAPE"),
@@ -1138,6 +1161,10 @@ bind_rows(prev_choix,
         caption = "Méthodes retenues (règle de parcimonie)") %>%
   kable_styling(latex_options = "HOLD_position")
 ```
+
+
+Les écarts entre les meilleures méthodes sont faibles : dans le groupe B, la combinaison, ARIMA, ETS et la méthode naïve se tiennent en 0,1 point. Une différence aussi faible, mesurée sur quelques mois, n'est pas significative. Le choix suit donc une règle de parcimonie : on retient la méthode la plus simple dont l'erreur ne dépasse pas celle de la meilleure méthode de plus de 0,5 point. Cette règle est appliquée automatiquement à chaque groupe, et pourrait l'être de la même façon à un parc beaucoup plus grand.
+
 
 La méthode naïve est retenue pour les cinq groupes. Sur un horizon d'un mois, la consommation d'un site est très proche de celle du mois précédent, et les modèles plus complexes n'apportent pas de gain mesurable. Les méthodes saisonnières testées dans le groupe B font nettement moins bien (3,6 % et 5,4 %) : la légère hausse estivale observée sur de nombreux sites n'améliore pas la prévision du mois suivant. De même, pour 0998BR, les méthodes saisonnières sont moins précises que les méthodes de tendance, ce qui confirme l'absence de saisonnalité exploitable sur ce site.
 
@@ -1153,10 +1180,12 @@ Deux remarques sur la validation. La méthode STL n'a pas pu être estimée pour
 ## 4.4 Prévision de décembre 2021
 
 ```{r}
-# Méthode retenue pour chaque site : celle de son groupe, sauf 0698BR
+# Méthode retenue : celle du groupe, sauf pour les deux grands sites (choix par site)
 prev_dec <- prev_groupes %>%
   left_join(prev_choix %>% select(GROUPE, METHODE), by = "GROUPE") %>%
-  mutate(METHODE = if_else(NAME == "0698BR", prev_choix_0698$METHODE, METHODE))
+  left_join(prev_choix_grands %>% select(NAME, METHODE_G = METHODE), by = "NAME") %>%
+  mutate(METHODE = coalesce(METHODE_G, METHODE)) %>%
+  select(-METHODE_G)
 
 # Prévision : toute la période d'apprentissage, jusqu'en novembre 2021
 prev_dec$KWH_JOUR <- NA
@@ -1179,36 +1208,60 @@ prev_q80 <- prev_resultats %>%
   group_by(GROUPE) %>%
   summarise(Q80 = quantile(ERREUR_PCT, 0.8, na.rm = TRUE))
 
-prev_q80_0698 <- prev_resultats %>%
-  filter(NAME == "0698BR", METHODE == prev_choix_0698$METHODE) %>%
-  pull(ERREUR_PCT) %>%
-  quantile(0.8, na.rm = TRUE)
+prev_q80_grands <- prev_resultats %>%
+  inner_join(prev_choix_grands %>% select(NAME, METHODE), by = c("NAME", "METHODE")) %>%
+  group_by(NAME) %>%
+  summarise(Q80_G = quantile(ERREUR_PCT, 0.8, na.rm = TRUE))
 
-# Dernière facture à confirmer (section 3.3) : incertitude doublée
+# Dernière facture à confirmer (section 3.3) ou historique de moins d'un an : incertitude doublée
 prev_a_confirmer <- prep %>% filter(FLAG == "À confirmer") %>% pull(NAME)
 
 prev_dec <- prev_dec %>%
-  select(-any_of(c("Q80", "BAS", "HAUT"))) %>%
+  select(-any_of(c("Q80", "Q80_G", "BAS", "HAUT"))) %>%
   left_join(prev_q80, by = "GROUPE") %>%
-  mutate(Q80  = if_else(NAME == "0698BR", unname(prev_q80_0698), Q80),
-         Q80  = if_else(NAME %in% prev_a_confirmer, 2 * Q80, Q80),
+  left_join(prev_q80_grands, by = "NAME") %>%
+  mutate(Q80  = coalesce(Q80_G, Q80),
+         Q80  = if_else(NAME %in% prev_a_confirmer | MOIS < 12, 2 * Q80, Q80),
          BAS  = KWH_DEC * (1 - Q80 / 100),
-         HAUT = KWH_DEC * (1 + Q80 / 100))
+         HAUT = KWH_DEC * (1 + Q80 / 100)) %>%
+  select(-Q80_G)
 ```
 
 
 ```{r}
+# Erreurs de validation des méthodes retenues
+prev_retenus <- bind_rows(
+  prev_resultats %>% inner_join(prev_choix %>% select(GROUPE, METHODE),
+                                by = c("GROUPE", "METHODE")),
+  prev_resultats %>% inner_join(prev_choix_grands %>% select(NAME, METHODE),
+                                by = c("NAME", "METHODE"))) %>%
+  filter(!is.na(PREVU))
+
+# Erreur sur un total : somme des prévisions comparée à la somme des valeurs réelles, mois par mois
+prev_q80_total <- function(r) {
+  r %>%
+    group_by(MOIS) %>%
+    summarise(ERR = 100 * abs(sum(PREVU) - sum(REEL)) / sum(REEL)) %>%
+    pull(ERR) %>%
+    quantile(0.8)
+}
+
 prev_synthese <- prev_dec %>%
   group_by(GROUPE) %>%
-  summarise(SITES = n(), PREV = sum(KWH_DEC), BAS = sum(BAS), HAUT = sum(HAUT))
+  summarise(SITES = n(), PREV = sum(KWH_DEC)) %>%
+  left_join(prev_retenus %>%
+              group_by(GROUPE) %>%
+              group_modify(~ tibble(Q = prev_q80_total(.x))),
+            by = "GROUPE")
 
-prev_total <- prev_synthese %>%
-  summarise(GROUPE = "Total", SITES = sum(SITES),
-            PREV = sum(PREV), BAS = sum(BAS), HAUT = sum(HAUT))
+prev_total <- tibble(GROUPE = "Total", SITES = sum(prev_synthese$SITES),
+                     PREV = sum(prev_synthese$PREV), Q = prev_q80_total(prev_retenus))
 
 bind_rows(prev_synthese, prev_total) %>%
-  mutate(PREV       = fr(PREV),
-         INTERVALLE = paste0(fr(BAS), " – ", fr(HAUT))) %>%
+  mutate(BAS        = PREV * (1 - Q / 100),
+         HAUT       = PREV * (1 + Q / 100),
+         INTERVALLE = paste0(fr(BAS), " – ", fr(HAUT)),
+         PREV       = fr(PREV)) %>%
   select(GROUPE, SITES, PREV, INTERVALLE) %>%
   kable(col.names = c("Groupe", "Sites", "Prévision (kWh)", "Intervalle (kWh)"),
         align = c("l", "r", "r", "r"), booktabs = TRUE,
@@ -1404,6 +1457,3 @@ prev_dec %>%
         caption = "Prévision de décembre 2021 pour chacun des 92 sites") %>%
   kable_styling(latex_options = "repeat_header", font_size = 8)
 ```
-
-
-
