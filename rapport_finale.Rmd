@@ -830,11 +830,12 @@ prev_saison <- prep %>%
 ```
 
 ```{r}
-# Règle : saisonnier si force >= 0,6, amplitude >= 15 % et historique complet
+# Sites saisonniers : force >= 0,6, amplitude >= 15 % et historique complet
 saisonniers <- prev_saison %>%
   filter(FORCE >= 0.6, AMPLITUDE >= 0.15, MOIS == 35) %>%
   pull(NAME)
 
+# Groupes de la section 2.5 ; les deux grands sites sont traités à part
 prev_groupes <- prep %>%
   group_by(NAME) %>%
   summarise(MOIS = sum(TRAIN)) %>%
@@ -844,37 +845,42 @@ prev_groupes <- prep %>%
     CLUSTER == 1            ~ "Groupe 1 (croissance)",
     CLUSTER == 4            ~ "Groupe 4 (légère baisse)",
     CLUSTER %in% c(2, 3, 5) ~ "Groupes 2, 3, 5 (changement de niveau)"))
+
+prev_n    <- function(g) sum(prev_groupes$GROUPE == g)
+prev_mois <- function(s) prev_groupes$MOIS[prev_groupes$NAME == s]
 ```
 
-La prévision porte sur la consommation journalière corrigée, calculée sur la seule période d'apprentissage définie en annexe B.4. Les 35 mois sont disponibles pour tous les sites, mais pour les `r sum(prev_groupes$MOIS < 35)` sites ayant connu un changement durable de niveau, seuls les mois postérieurs à ce changement sont utilisés : les mois antérieurs décrivent un fonctionnement qui n'existe plus. La prévision journalière est ensuite multipliée par 31 jours pour obtenir la consommation de décembre.
+La prévision s'appuie directement sur les résultats des sections 2 et 3. Elle porte sur la consommation journalière corrigée (section 3) et ne conserve, pour les sites ayant changé de niveau, que les mois postérieurs à ce changement (annexe B.4). La prévision journalière est ensuite multipliée par 31 jours pour obtenir la consommation de décembre.
 
-### Repérage de la saisonnalité
+La règle de l'annexe B.4 retient `r sum(prev_groupes$MOIS < 35)` sites ayant changé de niveau, alors que les sections 2.5 et 2.6 en évoquent une dizaine. Les deux chiffres ne mesurent pas la même chose : les sections 2.5 et 2.6 décrivent les ruptures les plus marquées, visibles à l'œil (consommation doublée ou divisée), tandis que la règle retient aussi des changements plus modérés, dès 20 % et 100 kWh par mois, pourvu qu'ils soient durables. Pour la prévision, il est préférable d'écarter aussi ces mois anciens.
+
+Conformément à la section 2.5, la prévision reprend la segmentation par profil : les `r prev_n("Groupe 1 (croissance)")` sites en croissance (groupe 1), les `r prev_n("Groupe 4 (légère baisse)")` sites en légère baisse (groupe 4) et les `r prev_n("Groupes 2, 3, 5 (changement de niveau)")` sites qui ont changé de niveau (groupes 2, 3 et 5). Ces trois derniers groupes sont réunis car ils sont trop petits pour être évalués séparément (le groupe 2 ne compte qu'un site) et parce qu'ils sont traités de la même façon : seuls les mois postérieurs au changement sont utilisés. Comme dans la section 2, les deux grands sites sont traités à part, et la méthode est choisie pour chacun d'eux.
+
+### Remarque : saisonnalité
 
 Une prévision de décembre doit tenir compte d'un éventuel effet saisonnier. Pour chaque site disposant d'au moins deux ans d'historique, la série est décomposée (méthode STL) en une tendance, une composante saisonnière et un résidu. Deux indicateurs en sont tirés :
 
 - la **force** de la saisonnalité, entre 0 et 1 : elle est proche de 1 lorsque la composante saisonnière domine le résidu, c'est-à-dire lorsque le même profil se répète chaque année ;
 - l'**amplitude** : l'écart entre le mois le plus haut et le mois le plus bas de la composante saisonnière, rapporté à la consommation moyenne du site.
 
-Les deux indicateurs sont nécessaires : une saisonnalité très régulière mais de faible amplitude ne modifie pas la prévision, et à l'inverse une forte amplitude peut provenir d'un seul mois atypique qui ne se répète pas.
+Les deux indicateurs sont nécessaires : une saisonnalité très régulière mais de faible amplitude ne modifie pas la prévision, et à l'inverse une forte amplitude peut provenir d'un seul mois atypique qui ne se répète pas. Un site est considéré comme saisonnier si sa force dépasse 0,6, son amplitude 15 % et si ses 35 mois sont utilisés, ce qui donne au moins deux cycles annuels complets. `r length(saisonniers)` sites remplissent ces conditions : `r paste(saisonniers, collapse = ", ")`. 1026BR, malgré une force de `r fr(prev_saison$FORCE[prev_saison$NAME == "1026BR"], 2)`, a une amplitude de `r round(100 * prev_saison$AMPLITUDE[prev_saison$NAME == "1026BR"])` % seulement ; 0495KO, de force `r fr(prev_saison$FORCE[prev_saison$NAME == "0495KO"], 2)`, ne dispose que de `r prev_saison$MOIS[prev_saison$NAME == "0495KO"]` mois d'historique utilisable.
 
 ```{r}
 prev_saison %>%
   arrange(desc(AMPLITUDE)) %>%
   slice_head(n = 10) %>%
   bind_rows(filter(prev_saison, NAME == "0998BR")) %>%
-  mutate(DECISION = case_when(NAME %in% saisonniers ~ "Oui",
-                              NAME == "0998BR"      ~ "À départager",
-                              TRUE                  ~ "Non"),
+  mutate(DECISION  = if_else(NAME %in% saisonniers, "Oui", "Non"),
          FORCE     = format(round(FORCE, 2), decimal.mark = ","),
-                  AMPLITUDE = paste0(round(100 * AMPLITUDE), " %")) %>%
-    select(NAME, FORCE, AMPLITUDE, DECISION) %>%
-  kable(col.names = c("Site", "Force", "Amplitude", "Saisonnalité retenue"),
+         AMPLITUDE = paste0(round(100 * AMPLITUDE), " %")) %>%
+  select(NAME, FORCE, AMPLITUDE, DECISION) %>%
+  kable(col.names = c("Site", "Force", "Amplitude", "Saisonnier"),
         align = c("l", "r", "r", "c"), booktabs = TRUE,
         caption = "Les dix plus fortes amplitudes saisonnières, et 0998BR") %>%
   kable_styling(latex_options = "HOLD_position")
 ```
 
-```{r fig.height=4.8, fig.cap="Profil annuel des sites candidats : une courbe par année."}
+```{r fig.height=4.8, fig.pos="H", fig.cap="Profil annuel des sites candidats : une courbe par année."}
 prev_candidats_saison <- c("0698BR", "0480BR", "2106BB", "0998BR",
                            "0495KO", "0489KO", "1006BB", "1143BR")
 
@@ -891,12 +897,9 @@ prep %>%
   theme_minimal() + theme(legend.position = "bottom")
 ```
 
-La superposition des années confirme la saisonnalité de trois sites : 0698BR, dont la consommation culmine en juillet-août ; 0480BR, nettement plus consommateur en hiver ; et 2106BB, qui présente un pic estival (le plateau de l'été 2021 correspond aux valeurs remplacées en section 3). Pour 0489KO, 1006BB et 1143BR, l'amplitude élevée provient d'un seul mois atypique, déjà signalé en section 3, et non d'un profil qui se répète. 0495KO présente une légère hausse hivernale, mais d'environ 3 kWh par jour seulement, soit une centaine de kWh sur le mois : il est traité comme un site non saisonnier.
+La superposition des années confirme ces trois cas : 0698BR culmine en juillet-août, 0480BR consomme nettement plus en hiver et 2106BB présente un pic estival. Pour 2106BB, les constats des sections 3 et 4 sont compatibles : le pic d'été se répète chaque année, et en 2021 la facture de juillet présente en plus un écart compensé en septembre (relevé décalé), corrigé en section 3. La correction par la médiane des mois voisins aplatit toutefois le pic de l'été 2021. Pour 0489KO, 1006BB et 1143BR, l'amplitude élevée provient d'un seul mois atypique déjà signalé en section 3, et non d'un profil qui se répète. Enfin, pour 0998BR, les ondulations restent faibles (environ 7 %) et les deux mois de décembre observés évoluent en sens opposé.
 
-La section 3.5 recommande un modèle avec saisonnalité pour les deux grands sites. L'analyse ci-dessus confirme cette recommandation pour 0698BR. Pour 0998BR, le constat est moins net : la série présente des ondulations, avec un maximum en début d'année en 2020 comme en 2021, mais leur amplitude reste faible (environ 7 %) et les deux mois de décembre observés évoluent en sens opposé. Surtout, sa consommation baisse de façon continue depuis avril 2021. Plutôt que de trancher a priori, ce site forme un groupe à part : les méthodes saisonnières et les méthodes de tendance y sont comparées, et la validation détermine celle qui est retenue.
-
-
-Conformément à la section 2.5, le choix du modèle dépend du profil du site. Les sites sont répartis en cinq groupes selon la présence d'une saisonnalité et la longueur de l'historique disponible.
+Conformément à la segmentation de la section 2.5, la saisonnalité ne définit pas un groupe à part. Elle est prise en compte de deux façons : des méthodes saisonnières sont testées dans chaque groupe et pour les deux grands sites (section 4.3), et les sites concernés sont signalés lors de la prévision (section 4.4).
 
 
 ```{r}
@@ -906,19 +909,16 @@ prev_groupes %>% count(GROUPE) %>%
   kable_styling(latex_options = "HOLD_position")
 ```
 
+```{r fig.height=5.5, fig.pos="H", fig.cap="Quatre sites représentatifs : en bleu, les mois utilisés pour la prévision ; en gris, les mois écartés. Pointillés : mois de décembre."}
+prev_exemples <- c("0007BR", "0480BR", "1088KO", "1240BR")
+prev_lab_ex <- prev_groupes %>%
+  filter(NAME %in% prev_exemples) %>%
+  mutate(LAB = paste0(NAME, " (groupe ", CLUSTER, ")"))
+prev_lab_ex <- setNames(prev_lab_ex$LAB, prev_lab_ex$NAME)[prev_exemples]
 
-```{r}
-prev_exemples <- c("0480BR" = "A. Saisonnier : 0480BR",
-                   "0007BR" = "B. Historique long : 0007BR",
-                   "1088KO" = "C. Historique moyen : 1088KO",
-                   "1240BR" = "D. Historique très court : 1240BR")
-```
-
-```{r}
-prep$MONTH <- as.Date(prep$MONTH)
 prep %>%
-  filter(NAME %in% names(prev_exemples)) %>%
-  mutate(PANNEAU = factor(prev_exemples[NAME], levels = prev_exemples),
+  filter(NAME %in% prev_exemples) %>%
+  mutate(PANNEAU = factor(prev_lab_ex[NAME], levels = prev_lab_ex),
          UTILISE = if_else(TRAIN, "Utilisé pour la prévision",
                                   "Écarté (avant le changement de niveau)")) %>%
   ggplot(aes(MONTH, KWH_PER_DAY_CLEAN)) +
@@ -934,27 +934,27 @@ prep %>%
   labs(x = NULL, y = "kWh/jour") +
   theme_minimal() + theme(legend.position = "bottom")
 ```
-La figure présente un site représentatif de chaque groupe. 
 
-*-> Pour 0480BR (groupe A)*, la consommation augmente nettement chaque hiver : les pics coïncident avec les mois de décembre (pointillés). Un modèle sans saisonnalité sous-estimerait donc la consommation de décembre 2021.
-*-> Le site 0007BR (groupe B)* ne présente aucune rupture : les 35 mois sont utilisés et sa consommation progresse régulièrement, ce qui justifie un modèle avec tendance. 
-*-> 1088KO (groupe C)* a fortement augmenté sa consommation en 2020 : seuls les `r prev_groupes$MOIS[prev_groupes$NAME == "1088KO"]` mois qui suivent ce changement sont conservés, car l'ancien niveau ne reflète plus le fonctionnement actuel du site.
-*-> Enfin, 1240BR (groupe D)* ne dispose que de `r prev_groupes$MOIS[prev_groupes$NAME == "1240BR"]` mois depuis sa chute de mai 2021 : un historique aussi court ne permet pas d'estimer un modèle statistique fiable, et seule une méthode simple peut être utilisée.
+La figure présente quatre sites représentatifs :
 
-Ces quatre situations montrent qu'un modèle unique ne conviendrait pas à l'ensemble des sites : la méthode de prévision est donc adaptée à chaque groupe.
+- 0007BR (groupe 1) ne présente pas de rupture : ses 35 mois sont utilisés et sa consommation progresse régulièrement ;
+- 0480BR (groupe 4) consomme nettement plus chaque hiver, comme le montre la remarque sur la saisonnalité ci-dessus ;
+- 1088KO (groupe 5) a fortement augmenté sa consommation en 2020 : seuls les `r prev_mois("1088KO")` mois qui suivent ce changement sont conservés, car l'ancien niveau ne reflète plus le fonctionnement actuel du site ;
+- 1240BR (groupe 4) ne dispose que de `r prev_mois("1240BR")` mois depuis sa chute de 2021 : un historique aussi court limite la prévision à des méthodes simples et justifie une incertitude élargie.
 
 
 
 ## 4.2 Méthodes de prévision
 
-Plusieurs méthodes de prévision sont mises en concurrence. Elles se répartissent en trois familles : des méthodes simples, qui servent de référence (une méthode plus complexe n'est retenue que si elle fait mieux qu'elles) ; des modèles de tendance pour les groupes B et C ; des méthodes saisonnières pour le groupe A, qui dispose d'au moins deux années d'historique. Les deux méthodes saisonnières les plus simples (SNAIVE et SNAIVE_CROISSANCE) sont également testées dans le groupe B, afin de vérifier si la légère hausse estivale observée sur de nombreux sites améliore la prévision. Enfin, deux combinaisons calculent la moyenne des prévisions de plusieurs méthodes : leurs erreurs se compensant en partie, la moyenne est souvent plus précise que chacune des méthodes prise isolément.
-
-Pour 0998BR (groupe E), les méthodes de tendance et les méthodes saisonnières sont toutes comparées.
+Plusieurs méthodes de prévision sont mises en concurrence. Les méthodes simples servent de référence : une méthode plus complexe n'est retenue que si elle fait mieux qu'elles. Les modèles de tendance (DRIFT, REGRESSION, ETS, ARIMA) répondent à la recommandation de la section 2.5, qui préconise un modèle avec tendance pour les groupes 1 et 4. Les deux méthodes saisonnières les plus simples (SNAIVE et SNAIVE_CROISSANCE) sont également testées dans ces deux groupes, afin de vérifier si la légère hausse estivale observée sur de nombreux sites améliore la prévision. Les méthodes saisonnières plus complexes, qui exigent au moins deux ans d'historique, sont réservées aux deux grands sites. Enfin, deux combinaisons calculent la moyenne des prévisions de plusieurs méthodes : leurs erreurs se compensant en partie, la moyenne est souvent plus précise que chacune des méthodes prise isolément.
 
 ```{r}
+# Chaque méthode reçoit l'historique x (kWh/jour, un point par mois)
+# et renvoie la prévision du mois suivant
 prev_methodes <- list(
   NAIVE = function(x) tail(x, 1),
   MOY3  = function(x) mean(tail(x, 3)),
+  MED3  = function(x) median(tail(x, 3)),
   DRIFT = function(x) {
     n <- length(x)
     x[n] + (x[n] - x[1]) / (n - 1)
@@ -969,17 +969,16 @@ prev_methodes <- list(
     n <- length(x); if (n < 12) stop("historique trop court")
     x[n - 11]
   },
+  SNAIVE2 = function(x) {
+    n <- length(x); if (n < 24) stop("historique trop court")
+    mean(c(x[n - 11], x[n - 23]))
+  },
   SNAIVE_CROISSANCE = function(x) {
     n <- length(x); if (n < 15) stop("historique trop court")
     x[n - 11] * mean(x[(n - 2):n]) / mean(x[(n - 14):(n - 12)])
   },
   STL    = function(x) as.numeric(stlf(ts(x, frequency = 12), h = 1)$mean),
-  SARIMA = function(x) as.numeric(forecast(auto.arima(ts(x, frequency = 12)), h = 1)$mean),
-  MED3    = function(x) median(tail(x, 3)),
-  SNAIVE2 = function(x) {
-    n <- length(x); if (n < 24) stop("historique trop court")
-    mean(c(x[n - 11], x[n - 23]))
-  }
+  SARIMA = function(x) as.numeric(forecast(auto.arima(ts(x, frequency = 12)), h = 1)$mean)
 )
 
 prev_methodes$COMBI_TENDANCE <- function(x) {
@@ -992,39 +991,29 @@ prev_methodes$COMBI_SAISON <- function(x) {
 
 ```{r}
 tribble(
-  ~`Méthode`,          ~Principe,                                                                                        ~Groupes,
-  "NAIVE",             "Valeur du dernier mois",                                                                          "A, B, C, D",
-  "MOY3",              "Moyenne des trois derniers mois",                                                                 "B, C, D",
-  "MED3",              "Médiane des trois derniers mois, moins sensible à un mois atypique",                             "B, C, D",
-  "DRIFT",             "Prolongement de la pente entre le premier et le dernier mois",                                    "B, C",
-  "REGRESSION",        "Droite de tendance ajustée sur l'ensemble des mois",                                              "B, C",
-  "ETS",               "Lissage exponentiel : les mois récents pèsent davantage que les mois anciens",                    "B, C",
-  "ARIMA",             "Modèle ARIMA non saisonnier, ordres choisis automatiquement",                                     "B, C",
-  "SNAIVE",            "Valeur du même mois l'année précédente",                                                          "A",
-  "SNAIVE2",           "Moyenne du même mois sur les deux années précédentes",                                            "A",
-  "SNAIVE_CROISSANCE", "Même mois l'année précédente, corrigé de l'évolution du site sur un an",                          "A",
-  "STL",               "Décomposition en tendance, saisonnalité et résidu, puis prévision",                               "A",
-  "SARIMA",            "Modèle ARIMA saisonnier (période de 12 mois)",                                                    "A",
-  "COMBI_TENDANCE",    "Moyenne des prévisions MOY3, ETS et ARIMA",                                                       "B, C",
-  "COMBI_SAISON",      "Moyenne des prévisions SNAIVE2, STL et SARIMA",                                                   "A"
+  ~`Méthode`,          ~Principe,                                                                        ~`Utilisée pour`,
+  "NAIVE",             "Valeur du dernier mois",                                                          "Tous",
+  "MOY3",              "Moyenne des trois derniers mois",                                                 "Tous",
+  "MED3",              "Médiane des trois derniers mois, moins sensible à un mois atypique",             "Tous",
+  "DRIFT",             "Prolongement de la pente entre le premier et le dernier mois",                    "Tous",
+  "REGRESSION",        "Droite de tendance ajustée sur l'ensemble des mois",                              "Tous",
+  "ETS",               "Lissage exponentiel : les mois récents pèsent davantage que les mois anciens",    "Tous",
+  "ARIMA",             "Modèle ARIMA non saisonnier, ordres choisis automatiquement (auto.arima)",        "Tous",
+  "COMBI_TENDANCE",    "Moyenne des prévisions MOY3, ETS et ARIMA",                                       "Tous",
+  "SNAIVE",            "Valeur du même mois l'année précédente",                                          "Groupes 1 et 4, grands sites",
+  "SNAIVE_CROISSANCE", "Même mois l'année précédente, corrigé de l'évolution du site sur un an",          "Groupes 1 et 4, grands sites",
+  "SNAIVE2",           "Moyenne du même mois sur les deux années précédentes",                            "Grands sites",
+  "STL",               "Décomposition en tendance, saisonnalité et résidu, puis prévision",               "Grands sites",
+  "SARIMA",            "Modèle ARIMA saisonnier (période de 12 mois)",                                    "Grands sites",
+  "COMBI_SAISON",      "Moyenne des prévisions SNAIVE2, STL et SARIMA",                                   "Grands sites"
 ) %>%
   kable(booktabs = TRUE, caption = "Méthodes de prévision comparées") %>%
   kable_styling(latex_options = "HOLD_position", font_size = 9) %>%
-  column_spec(2, width = "9cm")
+  column_spec(2, width = "8cm")
 ```
 
 
 ## 4.3 Validation des méthodes sur le passé
-
-Chaque méthode est évaluée sur des mois déjà observés, en se plaçant à la fin du mois précédent : pour prévoir un mois de test, la méthode ne dispose que des mois antérieurs, puis sa prévision est comparée à la valeur réelle. L'opération est répétée sur les onze derniers mois (janvier à novembre 2021) pour les groupes A et E, afin d'inclure un hiver et un été, sur les six derniers mois pour les groupes B et C, et sur les trois derniers pour 1240BR (groupe D), dont l'historique est très court.
-
-L'erreur est mesurée par la MAPE (*Mean Absolute Percentage Error*), moyenne des écarts relatifs entre prévision et réalité :
-
-\[
-\mathrm{MAPE} = \frac{1}{n}\sum_{t=1}^{n} \frac{|\,\text{prévu}_t - \text{réel}_t\,|}{\text{réel}_t} \times 100 .
-\]
-
-Exprimée en pourcentage, elle permet de comparer des sites de tailles très différentes.
 
 ```{r}
 # Méthodes comparées dans chaque groupe
@@ -1039,23 +1028,15 @@ prev_candidats <- list(
   "Groupe 4 (légère baisse)"               = c(prev_tendance, "SNAIVE", "SNAIVE_CROISSANCE"),
   "Groupes 2, 3, 5 (changement de niveau)" = prev_tendance)
 
-# Nombre de mois testés dans chaque groupe
-prev_n_test <- c("A. Saisonnier"              = 11,
-                 "B. Historique long"         = 6,
-                 "C. Historique moyen"        = 6,
-                 "D. Historique très court"   = 3,
-                 "E. Grand site à départager" = 11)
-
-
 # Validation d'un site : pour chaque mois testé, chaque méthode ne voit
 # que les mois précédents et prévoit le mois testé
 prev_backtest_site <- function(d, methodes, n_test) {
   x <- d$KWH_PER_DAY_CLEAN
   n <- length(x)
   res <- NULL
-  for (k in (n - n_test + 1):n) {            # chaque mois testé
-    historique <- x[1:(k - 1)]                # seulement les mois AVANT
-    for (m in methodes) {                      # chaque méthode
+  for (k in (n - n_test + 1):n) {
+    historique <- x[1:(k - 1)]
+    for (m in methodes) {
       prevu <- tryCatch(prev_methodes[[m]](historique), error = function(e) NA)
       res <- rbind(res, data.frame(MOIS = d$MONTH[k], METHODE = m,
                                    PREVU = prevu, REEL = x[k]))
@@ -1074,8 +1055,7 @@ prev_sites <- prev_groupes$NAME
 for (prev_i in seq_along(prev_sites)) {
   prev_nom    <- prev_sites[prev_i]
   prev_groupe <- prev_groupes$GROUPE[prev_groupes$NAME == prev_nom]
-  prev_mois   <- prev_groupes$MOIS[prev_groupes$NAME == prev_nom]
-  prev_nt     <- min(12, prev_mois - 6)
+  prev_nt     <- min(12, prev_groupes$MOIS[prev_groupes$NAME == prev_nom] - 6)
   message(prev_i, "/", length(prev_sites), " : ", prev_nom, " (", max(prev_nt, 0), " mois testés)")
   if (prev_nt < 1) next
 
@@ -1122,13 +1102,26 @@ prev_choix_grands <- prev_mape_grands %>%
   group_by(NAME) %>%
   group_modify(~ prev_choisir(.x)) %>%
   ungroup()
+
+# Pour citer les erreurs dans le texte
+prev_p  <- function(g, m) paste0(fr(prev_mape$MAPE[prev_mape$GROUPE == g & prev_mape$METHODE == m], 1), " %")
+prev_pg <- function(s, m) paste0(fr(prev_mape_grands$MAPE[prev_mape_grands$NAME == s & prev_mape_grands$METHODE == m], 1), " %")
+prev_G1 <- "Groupe 1 (croissance)"; prev_G4 <- "Groupe 4 (légère baisse)"
 ```
+
+Chaque méthode est évaluée sur des mois déjà observés, en se plaçant à la fin du mois précédent : pour prévoir un mois de test, la méthode ne dispose que des mois antérieurs, puis sa prévision est comparée à la valeur réelle. L'opération est répétée sur les douze derniers mois, de décembre 2020 à novembre 2021, afin que la validation comprenne un mois de décembre, un hiver et un été. Pour les sites dont l'historique utilisable est court, au moins six mois sont conservés pour l'apprentissage, et la validation porte alors sur moins de mois.
+
+L'erreur est mesurée par la MAPE (*Mean Absolute Percentage Error*), moyenne des écarts relatifs entre prévision et réalité :
+
+\[
+\mathrm{MAPE} = \frac{1}{n}\sum_{t=1}^{n} \frac{|\,\text{prévu}_t - \text{réel}_t\,|}{\text{réel}_t} \times 100 .
+\]
+
+Exprimée en pourcentage, elle permet de comparer des sites de tailles très différentes.
 
 ```{r}
 prev_mape %>%
-  mutate(G = case_when(GROUPE == "Groupe 1 (croissance)"    ~ "G1",
-                       GROUPE == "Groupe 4 (légère baisse)" ~ "G4",
-                       TRUE                                 ~ "G235"),
+  mutate(G = case_when(GROUPE == prev_G1 ~ "G1", GROUPE == prev_G4 ~ "G4", TRUE ~ "G235"),
          MAPE = paste0(fr(MAPE, 1), " %")) %>%
   select(METHODE, G, MAPE) %>%
   pivot_wider(names_from = G, values_from = MAPE, values_fill = "–") %>%
@@ -1151,6 +1144,8 @@ prev_mape_grands %>%
   kable_styling(latex_options = "HOLD_position")
 ```
 
+Les écarts entre les meilleures méthodes sont faibles. Le choix suit donc une règle de parcimonie : on retient la méthode la plus simple dont l'erreur ne dépasse pas celle de la meilleure méthode de plus de 0,5 point, une différence plus faible, mesurée sur douze mois au plus, n'étant pas significative. Cette règle est appliquée automatiquement à chaque groupe, et pourrait l'être de la même façon à un parc beaucoup plus grand.
+
 ```{r}
 bind_rows(prev_choix,
           prev_choix_grands %>% mutate(GROUPE = paste0(NAME, " (grand site)"))) %>%
@@ -1162,20 +1157,13 @@ bind_rows(prev_choix,
   kable_styling(latex_options = "HOLD_position")
 ```
 
+La méthode naïve est retenue pour les trois groupes de la section 2.5. Ce résultat ne contredit pas la recommandation de la section 2.5 d'un modèle avec tendance pour les groupes 1 et 4 : ces modèles sont aussi précis que la méthode naïve (dans le groupe 1, ARIMA `r prev_p(prev_G1, "ARIMA")` et méthode naïve `r prev_p(prev_G1, "NAIVE")` ; dans le groupe 4, DRIFT `r prev_p(prev_G4, "DRIFT")` et méthode naïve `r prev_p(prev_G4, "NAIVE")`), mais pas davantage. La croissance d'environ 6 % par an du groupe 1, soit 0,5 % par mois, est en effet trop faible pour se voir sur un horizon d'un mois. À précision égale, la méthode la plus simple est retenue.
 
-Les écarts entre les meilleures méthodes sont faibles : dans le groupe B, la combinaison, ARIMA, ETS et la méthode naïve se tiennent en 0,1 point. Une différence aussi faible, mesurée sur quelques mois, n'est pas significative. Le choix suit donc une règle de parcimonie : on retient la méthode la plus simple dont l'erreur ne dépasse pas celle de la meilleure méthode de plus de 0,5 point. Cette règle est appliquée automatiquement à chaque groupe, et pourrait l'être de la même façon à un parc beaucoup plus grand.
+Les méthodes saisonnières font nettement moins bien dans les groupes 1 et 4 (SNAIVE : `r prev_p(prev_G1, "SNAIVE")` et `r prev_p(prev_G4, "SNAIVE")`) : la légère hausse estivale de nombreux sites n'améliore pas la prévision du mois suivant.
 
+Pour 0698BR, les modèles SARIMA (`r prev_pg("0698BR", "SARIMA")`), STL (`r prev_pg("0698BR", "STL")`) et ARIMA (`r prev_pg("0698BR", "ARIMA")`) sont nettement plus précis que la méthode naïve (`r prev_pg("0698BR", "NAIVE")`) ; la règle de parcimonie retient ARIMA, le plus simple des trois. Pour 0998BR, la méthode naïve (`r prev_pg("0998BR", "NAIVE")`) fait aussi bien que les modèles de tendance, et les méthodes saisonnières sont moins précises : la saisonnalité de ce site n'est pas exploitable.
 
-La méthode naïve est retenue pour les cinq groupes. Sur un horizon d'un mois, la consommation d'un site est très proche de celle du mois précédent, et les modèles plus complexes n'apportent pas de gain mesurable. Les méthodes saisonnières testées dans le groupe B font nettement moins bien (3,6 % et 5,4 %) : la légère hausse estivale observée sur de nombreux sites n'améliore pas la prévision du mois suivant. De même, pour 0998BR, les méthodes saisonnières sont moins précises que les méthodes de tendance, ce qui confirme l'absence de saisonnalité exploitable sur ce site.
-
-Le modèle ARIMA non saisonnier, ajouté au groupe A à titre de contrôle, fait moins bien que la méthode naïve (5,5 %).
-
-Seul le grand site 0698BR, qui associe une forte croissance et une saisonnalité marquée, bénéficie d'une méthode saisonnière corrigée de la croissance (2,9 % contre 4,2 % pour la méthode naïve).
-
-Conformément à la section 2.5, les résultats du groupe B ont également été examinés séparément pour les sites en croissance (profil 1) et en légère baisse (profil 4). Le classement des méthodes est le même dans les deux cas : la croissance d'environ 6 % par an, soit 0,5 % par mois, est trop faible pour qu'un modèle de tendance fasse mieux que la méthode naïve à un mois.
-
-Deux remarques sur la validation. La méthode STL n'a pas pu être estimée pour le premier mois de test des groupes A et E, l'historique disponible (24 mois) étant trop court ; son erreur est calculée sur les mois restants. Par ailleurs, la validation porte sur les consommations corrigées : pour les quelques mois remplacés en section 3, la valeur de référence dépend en partie des mois voisins.
-
+Deux remarques sur la validation. Les méthodes saisonnières ne peuvent pas être estimées lorsque l'historique disponible est trop court (moins de 12 mois pour SNAIVE, 24 mois pour SNAIVE2 et STL) ; leur erreur est alors calculée sur les mois restants. Par ailleurs, la validation porte sur les consommations corrigées : pour les quelques mois remplacés en section 3, la valeur de référence dépend en partie des mois voisins.
 
 ## 4.4 Prévision de décembre 2021
 
@@ -1194,15 +1182,13 @@ for (prev_i in seq_len(nrow(prev_dec))) {
     filter(NAME == prev_dec$NAME[prev_i], TRAIN) %>%
     arrange(MONTH) %>%
     pull(KWH_PER_DAY_CLEAN)
-  prev_dec$KWH_JOUR[prev_i] <- prev_methodes[[prev_dec$METHODE[prev_i]]](prev_x)
+  prev_dec$KWH_JOUR[prev_i] <- tryCatch(
+    prev_methodes[[prev_dec$METHODE[prev_i]]](prev_x),
+    error = function(e) prev_methodes$NAIVE(prev_x))
 }
-
 prev_dec <- prev_dec %>% mutate(KWH_DEC = 31 * KWH_JOUR)
-```
 
-
-```{r}
-# Seuil d'erreur : 80 % des erreurs de validation de la méthode retenue sont plus petites
+# Intervalle : erreur que la méthode retenue n'a pas dépassée dans 80 % des mois de validation
 prev_q80 <- prev_resultats %>%
   inner_join(prev_choix %>% select(GROUPE, METHODE), by = c("GROUPE", "METHODE")) %>%
   group_by(GROUPE) %>%
@@ -1217,7 +1203,6 @@ prev_q80_grands <- prev_resultats %>%
 prev_a_confirmer <- prep %>% filter(FLAG == "À confirmer") %>% pull(NAME)
 
 prev_dec <- prev_dec %>%
-  select(-any_of(c("Q80", "Q80_G", "BAS", "HAUT"))) %>%
   left_join(prev_q80, by = "GROUPE") %>%
   left_join(prev_q80_grands, by = "NAME") %>%
   mutate(Q80  = coalesce(Q80_G, Q80),
@@ -1225,11 +1210,8 @@ prev_dec <- prev_dec %>%
          BAS  = KWH_DEC * (1 - Q80 / 100),
          HAUT = KWH_DEC * (1 + Q80 / 100)) %>%
   select(-Q80_G)
-```
 
-
-```{r}
-# Erreurs de validation des méthodes retenues
+# Intervalle des groupes et du total : erreur mesurée sur le total de chaque mois de validation
 prev_retenus <- bind_rows(
   prev_resultats %>% inner_join(prev_choix %>% select(GROUPE, METHODE),
                                 by = c("GROUPE", "METHODE")),
@@ -1237,7 +1219,6 @@ prev_retenus <- bind_rows(
                                 by = c("NAME", "METHODE"))) %>%
   filter(!is.na(PREVU))
 
-# Erreur sur un total : somme des prévisions comparée à la somme des valeurs réelles, mois par mois
 prev_q80_total <- function(r) {
   r %>%
     group_by(MOIS) %>%
@@ -1254,37 +1235,46 @@ prev_synthese <- prev_dec %>%
               group_modify(~ tibble(Q = prev_q80_total(.x))),
             by = "GROUPE")
 
-prev_total <- tibble(GROUPE = "Total", SITES = sum(prev_synthese$SITES),
-                     PREV = sum(prev_synthese$PREV), Q = prev_q80_total(prev_retenus))
+prev_synthese <- bind_rows(
+  prev_synthese,
+  tibble(GROUPE = "Total", SITES = sum(prev_synthese$SITES),
+         PREV = sum(prev_synthese$PREV), Q = prev_q80_total(prev_retenus))) %>%
+  mutate(BAS = PREV * (1 - Q / 100), HAUT = PREV * (1 + Q / 100))
 
-bind_rows(prev_synthese, prev_total) %>%
-  mutate(BAS        = PREV * (1 - Q / 100),
-         HAUT       = PREV * (1 + Q / 100),
-         INTERVALLE = paste0(fr(BAS), " – ", fr(HAUT)),
+prev_tot <- prev_synthese %>% filter(GROUPE == "Total")
+prev_part_grands <- sum(prev_dec$KWH_DEC[prev_dec$GROUPE == "Grands sites"]) / prev_tot$PREV
+```
+
+```{r}
+prev_synthese %>%
+  mutate(INTERVALLE = paste0(fr(BAS), " – ", fr(HAUT)),
          PREV       = fr(PREV)) %>%
   select(GROUPE, SITES, PREV, INTERVALLE) %>%
   kable(col.names = c("Groupe", "Sites", "Prévision (kWh)", "Intervalle (kWh)"),
         align = c("l", "r", "r", "r"), booktabs = TRUE,
         caption = "Prévision de la consommation de décembre 2021 par groupe") %>%
   kable_styling(latex_options = "HOLD_position") %>%
-  row_spec(nrow(prev_synthese) + 1, bold = TRUE)
+  row_spec(nrow(prev_synthese), bold = TRUE)
 ```
 
-```{r fig.height=7, ig.pos="H", fig.cap="Historique depuis 2020 et prévision de décembre 2021 pour neuf sites. Ligne bleue : prévision ; zone bleue : intervalle (80 % des erreurs de validation) ; pointillés : décembre 2020."}
+La consommation totale prévue pour décembre 2021 est de `r fr(prev_tot$PREV)` kWh, avec un intervalle de `r fr(prev_tot$BAS)` à `r fr(prev_tot$HAUT)` kWh. Les deux grands sites en représentent `r pct(prev_part_grands)`, ce qui confirme l'intérêt de les suivre séparément.
+
+L'intervalle d'un site correspond à l'erreur que la méthode retenue n'a pas dépassée dans 80 % des mois de validation. Il est doublé pour les trois sites dont la dernière facture reste à confirmer (section 3.3), puisque la méthode naïve reprend précisément ce dernier mois, et pour 1240BR, dont l'historique compte moins d'un an. Les intervalles des groupes et du total ne sont pas la somme des intervalles des sites, qui surestimerait l'incertitude puisque les erreurs des sites se compensent en partie : ils sont calculés de la même façon, à partir de l'erreur commise sur le total de chaque mois de validation. La liste complète des prévisions figure en annexe C.
+
+```{r fig.height=7, fig.pos="H", fig.cap="Historique depuis 2020 et prévision de décembre 2021 pour neuf sites. Ligne bleue : prévision ; zone bleue : intervalle ; pointillés : décembre 2020."}
 prev_sites_fig <- c("0698BR", "0998BR", "0480BR", "2106BB", "0007BR",
                     "0487BR", "1088KO", "1093KO", "1240BR")
 
 prev_lab <- prev_dec %>%
   filter(NAME %in% prev_sites_fig) %>%
-  mutate(LAB = paste0(NAME, " (groupe ", substr(GROUPE, 1, 1), ")"))
+  mutate(LAB = if_else(GROUPE == "Grands sites", paste0(NAME, " (grand site)"),
+                       paste0(NAME, " (groupe ", CLUSTER, ")")))
 prev_lab <- setNames(prev_lab$LAB, prev_lab$NAME)[prev_sites_fig]
 
-# Historique depuis janvier 2020
 prev_hist <- prep %>%
   filter(NAME %in% prev_sites_fig, MONTH >= as.Date("2020-01-01")) %>%
   mutate(PANNEAU = factor(prev_lab[NAME], levels = prev_lab))
 
-# Prévision : du dernier mois observé (novembre) à décembre
 prev_fan <- bind_rows(
   prep %>%
     filter(NAME %in% prev_sites_fig, MONTH == max(MONTH)) %>%
@@ -1304,14 +1294,39 @@ ggplot(prev_hist, aes(MONTH, KWH_PER_DAY_CLEAN)) +
   geom_line(data = prev_fan, aes(x = MONTH, y = Y),
             colour = "steelblue", linewidth = 0.9) +
   geom_point(data = filter(prev_fan, MONTH == as.Date("2021-12-01")),
-             aes(x = MONTH, y = Y), colour = "steelblue", size = 1.2) +
-  facet_wrap(~ PANNEAU, ncol = 2, scales = "free_y") +
+             aes(x = MONTH, y = Y), colour = "steelblue", size = 1.8) +
+    scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  facet_wrap(~ PANNEAU, ncol = 3, scales = "free_y") +
   labs(x = NULL, y = "kWh/jour") +
   theme_minimal()
 ```
 
+```{r}
+prev_0480     <- prev_dec %>% filter(NAME == "0480BR")
+prev_alt_0480 <- 31 * prev_methodes$SNAIVE2(
+  prep %>% filter(NAME == "0480BR", TRAIN) %>% arrange(MONTH) %>% pull(KWH_PER_DAY_CLEAN))
+```
 
+Pour la plupart des sites, la prévision prolonge le niveau récent. Pour 0698BR, le modèle ARIMA prévoit une baisse par rapport à novembre, cohérente avec le recul observé chaque année après le pic d'été.
 
+**Point d'attention : 0480BR.** La méthode de son groupe (méthode naïve) prévoit `r fr(prev_0480$KWH_DEC)` kWh, soit le niveau de novembre. Or ce site passe chaque hiver à un niveau plus élevé, et ses deux derniers mois de décembre ont été facturés à ce niveau : leur moyenne donne `r fr(prev_alt_0480)` kWh. La hausse de novembre 2021 marque le début de cette bascule hivernale, et la valeur saisonnière est donc la plus vraisemblable. La prévision du groupe est conservée afin d'appliquer la même règle à tous les sites, mais ce site est signalé pour vérification.
+
+## 4.5 À retenir
+
+- La prévision reprend les groupes de la section 2.5 ; les deux grands sites sont traités à part.
+- Sur un horizon d'un mois, la méthode naïve est aussi précise que des modèles plus complexes, avec une erreur moyenne de `r fr(min(prev_choix$MAPE), 1)` % à `r fr(max(prev_choix$MAPE), 1)` % selon le groupe. Les modèles de tendance recommandés en section 2.5 font aussi bien, mais pas mieux : la méthode naïve est retenue pour sa simplicité.
+- Pour 0698BR, le modèle ARIMA réduit nettement l'erreur (`r prev_pg("0698BR", "ARIMA")` contre `r prev_pg("0698BR", "NAIVE")` pour la méthode naïve).
+- La consommation totale prévue pour décembre 2021 est d'environ `r fr(round(prev_tot$PREV, -3))` kWh (intervalle : `r fr(round(prev_tot$BAS, -3))` à `r fr(round(prev_tot$HAUT, -3))` kWh), dont `r pct(prev_part_grands)` pour les deux grands sites.
+- Les trois sites dont la dernière facture reste à confirmer et 1240BR ont une incertitude élargie ; la prévision de 0480BR est probablement sous-estimée en raison de sa hausse hivernale.
+- Limites : 35 mois d'historique seulement, soit moins de trois cycles annuels, une validation sur douze mois au plus, et des valeurs de référence corrigées pour quelques mois.
+
+# 5. Conclusion
+
+L'analyse répond aux deux questions posées. Les factures sont dans l'ensemble cohérentes : la plupart des fortes variations s'expliquent par des changements durables de consommation, et seules quelques factures relèvent d'erreurs probables, détaillées en section 3. Le cas prioritaire est 1240BR, dont la consommation est quasi nulle depuis 2021 et doit être vérifiée auprès de l'opérateur.
+
+Pour prévoir la consommation du mois suivant, une procédure simple et automatisable suffit : les sites sont répartis selon leur profil (section 2.5), plusieurs méthodes sont comparées sur les mois passés, et la méthode la plus simple parmi les plus précises est retenue pour chaque groupe. Sur un horizon d'un mois, il s'agit de la méthode naïve, à l'exception du grand site 0698BR, mieux prévu par un modèle ARIMA. Un historique plus long, d'au moins trois années complètes, permettrait de mieux exploiter la saisonnalité, notamment pour les grands sites et pour 0480BR.
+
+\clearpage
 
 
 -------------------------------------------------
@@ -1442,12 +1457,12 @@ Seul l'historique postérieur au dernier changement détecté est utilisé pour 
 ```{r}
 prev_dec %>%
   arrange(GROUPE, NAME) %>%
-  mutate(G          = substr(GROUPE, 1, 1),
+  mutate(G          = if_else(GROUPE == "Grands sites", "Grand site", as.character(CLUSTER)),
          PREV       = fr(KWH_DEC),
          INTERVALLE = paste0(fr(BAS), " – ", fr(HAUT)),
          NOTE = case_when(NAME %in% prev_a_confirmer ~ "Dernière facture à confirmer",
                           NAME == "0480BR"            ~ "Pic hivernal probable",
-                          NAME == "1240BR"            ~ "Historique très court",
+                          MOIS < 12                   ~ "Historique très court",
                           TRUE                        ~ "")) %>%
   select(NAME, G, METHODE, PREV, INTERVALLE, NOTE) %>%
   kable(col.names = c("Site", "Groupe", "Méthode", "Prévision (kWh)",
